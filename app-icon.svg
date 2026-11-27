@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2030"/>
+      <stop offset="1" stop-color="#0d1017"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#3ecf8e"/>
+      <stop offset="0.55" stop-color="#5b9dff"/>
+      <stop offset="1" stop-color="#c08cff"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+
+  <!-- экг-линия: пульс -->
+  <path d="M120 552 H300 L360 552 L410 420 L480 700 L545 470 L600 552 H904"
+        fill="none" stroke="url(#line)" stroke-width="46"
+        stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- точка пульса -->
+  <circle cx="904" cy="552" r="34" fill="url(#line)"/>
+  <circle cx="904" cy="552" r="62" fill="none" stroke="url(#line)" stroke-width="10" opacity="0.35"/>
+</svg>

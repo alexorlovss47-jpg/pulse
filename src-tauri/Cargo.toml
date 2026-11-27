@@ -1,0 +1,29 @@
+[package]
+name = "sys-monitor"
+version = "0.1.0"
+description = "Pulse — native system monitor for Apple Silicon macOS"
+authors = ["Alex Eagles"]
+edition = "2024"
+
+[lib]
+name = "sys_monitor_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Точный пиннинг: API sysinfo ломается между минорными версиями
+sysinfo = "=0.40.4"
+# Библиотека macmon (без фичи "app" — TUI нам не нужен)
+macmon = { version = "0.12", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

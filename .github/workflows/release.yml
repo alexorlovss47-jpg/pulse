@@ -1,0 +1,97 @@
+name: release
+
+# Собирает .app и DMG на Apple Silicon и публикует их в GitHub Release.
+#
+# Как выпустить новую версию:
+#   1. поднять version в package.json, src-tauri/Cargo.toml, src-tauri/tauri.conf.json
+#   2. git commit && git push
+#   3. git tag v0.1.1 && git push origin v0.1.1
+#
+# Дальше всё делает CI.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег для сборки (например v0.1.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (macOS arm64)
+    # macos-latest сейчас указывает на образ macos-26-arm64 (Apple Silicon).
+    # Явные macos-14/13 на этом аккаунте не выделяются — проверено в kladovka.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11
+
+      - name: Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - name: cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Frontend deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and publish
+        uses: tauri-apps/tauri-action@action-v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: "Pulse ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          releaseDraft: false
+          prerelease: false
+          args: --target aarch64-apple-darwin
+
+      # tauri ставит ad-hoc подпись с пустыми ресурсами — Gatekeeper ругается.
+      # Переподписываем и пересобираем DMG уже из подписанного бандла.
+      - name: Re-sign and rebuild DMG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          APP="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Pulse.app"
+          test -d "$APP"
+
+          codesign --force --deep --sign - --timestamp=none "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          STAGE="$(mktemp -d)"
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+
+          OUT="$RUNNER_TEMP/Pulse_${TAG#v}_aarch64.dmg"
+          hdiutil create -volname Pulse -srcfolder "$STAGE" -ov -format UDZO "$OUT"
+
+          gh release upload "$TAG" "$OUT" --clobber
