@@ -50,8 +50,24 @@ if [ $? -ne 0 ]; then
     grep -E '^not ok|# fail' /tmp/pulse-test.log | head -5
     exit 1
 fi
-FE=$(grep -E '^# pass' /tmp/pulse-test.log | awk '{print $3}')
-if [ -z "$FE" ] || [ "$FE" -lt 5 ]; then
+
+# Формат node --test менялся между версиями: `# pass 13` (TAP) и `ℹ pass 13`
+# (спецификация). Первый запуск скрипта однажды упал именно здесь, потому что
+# лог оказался в третьем формате — поэтому теперь пробуем все известные и
+# печатаем хвост лога, если ни один не сработал.
+FE=$(grep -oE '^# pass [0-9]+' /tmp/pulse-test.log | tail -1 | grep -oE '[0-9]+$')
+if [ -z "$FE" ]; then
+    FE=$(grep -oE '^ℹ pass [0-9]+' /tmp/pulse-test.log | tail -1 | grep -oE '[0-9]+$')
+fi
+if [ -z "$FE" ]; then
+    FE=$(grep -oE '\bpass [0-9]+\b' /tmp/pulse-test.log | tail -1 | grep -oE '[0-9]+')
+fi
+if [ -z "$FE" ]; then
+    echo "TOO_FEW_FE_TESTS fe='' (не нашёл строку с итогом — вот хвост лога)"
+    tail -12 /tmp/pulse-test.log
+    exit 1
+fi
+if [ "$FE" -lt 5 ]; then
     echo "TOO_FEW_FE_TESTS fe='$FE'"
     exit 1
 fi
