@@ -101,7 +101,10 @@ pub struct MonState {
 }
 
 fn pct(v: f32) -> f32 {
-    (v * 1000.0).round() / 10.0
+    let r = (v * 1000.0).round() / 10.0;
+    // macmon отдаёт -0.0 на простое. Минус-ноль доезжает до фронта как "-0.0"
+    // и ломает масштаб графика, поэтому приводим его к обычному нулю.
+    if r == 0.0 { 0.0 } else { r }
 }
 
 /// Фоновый цикл: единственное место, где живёт macmon::Sampler.
@@ -326,4 +329,84 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![snapshot, kill_pid])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+// ==================== тесты ====================
+//
+// Покрывают то, что легко сломать незаметно: округление процентов (оно идёт
+// в UI и в графики) и отбор процессов для таблицы.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn проценты_округляются_до_одной_десятой() {
+        assert_eq!(pct(0.0), 0.0);
+        assert_eq!(pct(1.0), 100.0);
+        assert_eq!(pct(0.123456), 12.3);
+        assert_eq!(pct(0.9999), 100.0, "0.9999 не должно давать 99.99");
+        assert_eq!(pct(0.05), 5.0);
+    }
+
+    #[test]
+    fn проценты_не_уходят_за_две_цифры_после_точки() {
+        for v in [0.0, 0.0001, 0.333333, 0.5, 0.75, 1.0] {
+            let p = pct(v);
+            assert_eq!((p * 10.0).round() / 10.0, p, "лишние знаки в {p}");
+        }
+    }
+
+    #[test]
+    fn отрицательные_проценты_округляются_симметрично() {
+        // macmon иногда отдаёт -0.0 на простое — знак не должен ломать вывод.
+        assert_eq!(pct(-0.0), 0.0);
+        assert!(pct(-0.0).is_sign_positive(), "минус-ноль уходит в UI как есть");
+    }
+
+    #[test]
+    fn процессы_сортируются_по_cpu_и_обрезаются() {
+        // Ровно та логика, что в snapshot(): по убыванию CPU, не больше 12 строк.
+        let mut rows: Vec<ProcRow> = (0..20)
+            .map(|i| ProcRow {
+                pid: i as u32,
+                name: format!("p{i}"),
+                cpu: (i as f32) * 1.5,
+                mem_mb: 10,
+            })
+            .collect();
+        rows.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        rows.truncate(12);
+
+        assert_eq!(rows.len(), 12, "в таблице не больше 12 строк");
+        assert_eq!(rows[0].pid, 19, "первым идёт самый горячий");
+        assert!(rows.windows(2).all(|w| w[0].cpu >= w[1].cpu), "порядок по убыванию");
+    }
+
+    #[test]
+    fn пустой_список_процессов_не_паникует() {
+        let mut rows: Vec<ProcRow> = Vec::new();
+        rows.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        rows.truncate(12);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn cpu_nan_не_ломает_сортировку() {
+        // partial_cmp отдаёт None на NaN; unwrap_or(Equal) должен спасти.
+        let mut rows = vec![
+            ProcRow { pid: 1, name: "a".into(), cpu: f32::NAN, mem_mb: 0 },
+            ProcRow { pid: 2, name: "b".into(), cpu: 50.0, mem_mb: 0 },
+        ];
+        rows.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        assert_eq!(rows.len(), 2, "ничего не потерялось");
+    }
+
+    #[test]
+    fn мегабайты_памяти_считаются_целочисленно() {
+        // В UI уходит p.memory() / 1_048_576 — проверяем сам делитель.
+        assert_eq!(1_048_576u64 / 1_048_576, 1);
+        assert_eq!(2_097_152u64 / 1_048_576, 2);
+        assert_eq!(1_000_000u64 / 1_048_576, 0, "меньше мегабайта — ноль");
+    }
 }

@@ -1,45 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Snapshot } from "./types";
+import { bytes, heat, temp, uptime, watts } from "./format";
 
 const HISTORY = 60; // секунд на графике
-
-/** Форматирование байт в человекочитаемое. */
-function bytes(n: number): string {
-  if (n < 1024) return `${n} Б`;
-  const units = ["КБ", "МБ", "ГБ", "ТБ"];
-  let v = n / 1024;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
-}
-
-function watts(w: number): string {
-  return w < 0.01 ? "0 Вт" : `${w.toFixed(w < 10 ? 2 : 1)} Вт`;
-}
-
-function temp(t: number | null): string {
-  return t == null ? "—" : `${t.toFixed(1)}°`;
-}
-
-function uptime(secs: number): string {
-  const d = Math.floor(secs / 86400);
-  const h = Math.floor((secs % 86400) / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  if (d > 0) return `${d}д ${h}ч`;
-  if (h > 0) return `${h}ч ${m}м`;
-  return `${m}м`;
-}
-
-/** Цвет по нагрузке: зелёный → жёлтый → красный. */
-function heat(pct: number): string {
-  if (pct < 40) return "#3ecf8e";
-  if (pct < 70) return "#e8c25a";
-  return "#e8635a";
-}
 
 /** Мини-график на canvas — без библиотек, чтобы не тянуть зависимости. */
 function Spark({

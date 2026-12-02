@@ -387,3 +387,19 @@ table.procs .name {
   display: flex;
   gap: 12px;
 }
+
+/* Системное «Уменьшить движение»: пульс бренда выключаем совсем, остальные
+   переходы сводим к мгновенным — как в остальных приложениях macOS. */
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot {
+    animation: none;
+    box-shadow: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
