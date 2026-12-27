@@ -12,11 +12,27 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "Pulse",
         "width": 1180,
         "height": 1040,
         "minWidth": 820,
-        "minHeight": 560
+        "minHeight": 560,
+        "visible": true,
+        "skipTaskbar": true
+      },
+      {
+        "label": "popover",
+        "title": "Pulse",
+        "width": 320,
+        "height": 460,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false
       }
     ],
     "security": {
@@ -32,6 +48,9 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
   }
 }

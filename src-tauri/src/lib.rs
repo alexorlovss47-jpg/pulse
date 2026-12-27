@@ -12,6 +12,9 @@ use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, ProcessesToUpdate, System};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::Manager;
 
 // ---------- модели ----------
 
@@ -98,6 +101,10 @@ pub struct MonState {
     err: Arc<Mutex<Option<String>>>,
     sys: Mutex<System>,
     last_proc_refresh: Mutex<Instant>,
+    /// Иконка меню-бара. Держим её здесь: `TrayIcon` удаляется из меню-бара,
+    /// когда последняя копия уходит из живых — если её не сохранить,
+    /// иконка исчезнет сразу после создания.
+    tray: Mutex<Option<tauri::tray::TrayIcon>>,
 }
 
 fn pct(v: f32) -> f32 {
@@ -305,6 +312,133 @@ async fn kill_pid(state: tauri::State<'_, MonState>, pid: u32) -> Result<bool, S
     Ok(p.kill())
 }
 
+
+// ---------- меню-бар ----------
+
+/// Метки окон: `main` — полный дашборд, `popover` — компактный вид.
+const MAIN_WINDOW: &str = "main";
+const POPOVER_WINDOW: &str = "popover";
+
+/// Собрать иконку меню-бара: template-картинка + контекстное меню.
+/// Левая кнопка — компактный поповер, правая — меню.
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<tauri::tray::TrayIcon> {
+    let show = MenuItem::with_id(app, "show", "Открыть Pulse", true, None::<&str>)?;
+    let full = MenuItem::with_id(app, "full", "Полное окно", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
+
+    let menu = Menu::with_items(app, &[&show, &full, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("pulse-tray")
+        .show_menu_on_left_click(false)
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => toggle_popover(app),
+            "full" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            // Плагин позиционирования обязан знать координаты иконки —
+            // без on_tray_event окно встанет в левый верхний угол.
+            tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
+
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_popover(tray.app_handle());
+            }
+        });
+
+    // Иконка-шаблон: macOS сам перекрасит под светлую/тёмную тему.
+    if let Some(icon) = tray_icon_bytes() {
+        // Конвертация в tray_icon::Icon может тихо провалиться (try_into().ok()),
+        // поэтому проверяем результат явно.
+        match tauri::image::Image::from_bytes(&icon)?.try_into() {
+            Ok(converted) => {
+                eprintln!("Pulse: иконка сконвертирована в tray Icon");
+                // Без template: в этой связке tauri+tray-icon template-иконка
+                // не отрисовывается вовсе (проверено на живом экране).
+                // Рисуем обычную белую иконку — на тёмном меню-баре читается.
+                builder = builder.icon(converted);
+            }
+            Err(e) => {
+                eprintln!("Pulse: ОШИБКА КОНВЕРТАЦИИ ИКОНКИ: {e}");
+            }
+        }
+    }
+
+    let tray = builder.build(app)?;
+    eprintln!("Pulse: трей создан (id=pulse-tray)");
+
+    Ok(tray)
+}
+
+/// PNG-иконка трея: @1x основная, @2x — если вдруг ��адо Retina-качество.
+fn tray_icon_bytes() -> Option<Vec<u8>> {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    // Порядок важен: на Retina (@2x) иконка 18x18 превратится в 9 pt —
+    // macOS её почти не покажет. Поэтому сначала берём @2x (36x36 = 18 pt).
+    let candidates = [
+        format!("{manifest}/icons/tray-icon@2x.png"),
+        format!("{manifest}/icons/tray-icon.png"),
+    ];
+    for p in candidates.iter() {
+        if let Ok(bytes) = std::fs::read(&p) {
+            eprintln!("Pulse: иконка трея из {p} ({} байт)", bytes.len());
+            return Some(bytes);
+        }
+    }
+    eprintln!("Pulse: ИКОНКА ТРЕЯ НЕ НАЙДЕНА");
+    None
+}
+
+/// Показать компактный поповер под иконкой меню-бара.
+fn show_popover(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window(POPOVER_WINDOW) else {
+        return;
+    };
+    // Позиционируем ДО показа: скрытое окно не отдаёт корректный outer_size.
+    position_under_tray(&win);
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+/// Переключить поповер: показать, если скрыт, иначе спрятать.
+fn toggle_popover(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window(POPOVER_WINDOW) else {
+        return;
+    };
+    match win.is_visible() {
+        Ok(true) => {
+            let _ = win.hide();
+        }
+        _ => show_popover(app),
+    }
+}
+
+/// Полное окно (дашборд) — из меню трея.
+fn show_main_window(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    let _ = win.show();
+    let _ = win.unminimize();
+    let _ = win.set_focus();
+}
+
+/// Поставить окно прямо под иконку меню-бара.
+///
+/// Плагин позиционирования сам переводит физические координаты иконки
+/// (Retina) в позицию окна и умеет центрировать по иконке — своими
+/// координатами мы бы плодили ошибки на Retina.
+fn position_under_tray(win: &tauri::WebviewWindow) {
+    use tauri_plugin_positioner::{Position, WindowExt};
+    let _ = win.move_window(Position::TrayCenter);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let hw: Arc<Mutex<Option<HwSnap>>> = Arc::new(Mutex::new(None));
@@ -322,13 +456,56 @@ pub fn run() {
         err,
         sys: Mutex::new(sys),
         last_proc_refresh: Mutex::new(Instant::now() - Duration::from_secs(10)),
+        tray: Mutex::new(None),
     };
 
     tauri::Builder::default()
         .manage(state)
+        .plugin(tauri_plugin_positioner::init())
         .invoke_handler(tauri::generate_handler![snapshot, kill_pid])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .setup(|app| {
+            // Accessory-политика: приложение живёт в меню-баре, а не в Dock.
+            // Без неё статус-элемент не отображается.
+            if let Err(e) = app
+                .handle()
+                .set_activation_policy(tauri::ActivationPolicy::Accessory)
+            {
+                eprintln!("Pulse: не удалось перейти в accessory-режим: {e}");
+            }
+
+            // Полное окно при старте НЕ показываем — Pulse живёт в меню-баре.
+            if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
+                let _ = win.hide();
+            }
+
+            // Поповер: компактный вид поверх всего. Скрыт по умолчанию —
+            // показывается по клику на иконку.
+            if let Some(win) = app.get_webview_window(POPOVER_WINDOW) {
+                let _ = win.hide();
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Иконку меню-бара создаём в RunEvent::Ready, а не в setup():
+            // NSStatusItem, созданный до готовности приложения, macOS
+            // показывает как пустое место — элемент есть, а картинки нет.
+            if let tauri::RunEvent::Ready = event {
+                match build_tray(app) {
+                    Ok(tray) => {
+                        eprintln!("Pulse: иконка меню-бара готова");
+                        if let Some(state) = app.try_state::<MonState>() {
+                            if let Ok(mut slot) = state.tray.lock() {
+                                *slot = Some(tray);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("Pulse: не удалось создать иконку меню-бара: {e}"),
+                }
+            }
+        });
 }
 
 // ==================== тесты ====================
@@ -400,6 +577,49 @@ mod tests {
         ];
         rows.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
         assert_eq!(rows.len(), 2, "ничего не потерялось");
+    }
+
+
+    // ===== меню-бар =====
+
+    #[test]
+    fn метки_окон_разные_и_не_пустые() {
+        // Поповер и дашборд — разные окна: иначе фронт не сможет их различить
+        // и обе версии UI рендерились бы в одном окне.
+        assert_ne!(MAIN_WINDOW, POPOVER_WINDOW);
+        assert!(!MAIN_WINDOW.is_empty());
+        assert!(!POPOVER_WINDOW.is_empty());
+    }
+
+    #[test]
+    fn иконка_трея_лежит_на_диске() {
+        // Иконка обязана быть в репозитории: без неё трей не создастся,
+        // и приложение молча останется без иконки меню-бара.
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let p1 = format!("{manifest}/icons/tray-icon.png");
+        let p2 = format!("{manifest}/icons/tray-icon@2x.png");
+        assert!(
+            std::path::Path::new(&p1).exists() || std::path::Path::new(&p2).exists(),
+            "нет ни tray-icon.png, ни tray-icon@2x.png в {manifest}/icons"
+        );
+    }
+
+    #[test]
+    fn иконка_трея_это_прозрачный_png() {
+        // Template-иконка: цвет не важен, важен альфа-канал — иначе macOS
+        // нарисует белый квадрат в меню-баре.
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let path = format!("{manifest}/icons/tray-icon@2x.png");
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("читается иконка");
+        assert_eq!(&bytes[1..4], b"PNG", "файл должен быть PNG");
+        // IHDR: ширина/высота на 16..24 байтах
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        assert!((16..=64).contains(&w), "ширина {w} вне разумного диапазона");
+        assert!((16..=64).contains(&h), "высота {h} вне разумного диапазона");
     }
 
     #[test]

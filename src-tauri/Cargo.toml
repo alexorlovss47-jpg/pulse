@@ -13,13 +13,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# tray-icon нужен для меню-бара: без этой фичи нет TrayIconBuilder
+# image-png — чтобы загрузить PNG-иконку трея из ресурсов
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Точный пиннинг: API sysinfo ломается между минорными версиями
 sysinfo = "=0.40.4"
 # Библиотека macmon (без фичи "app" — TUI нам не нужен)
 macmon = { version = "0.12", default-features = false }
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
 
 [profile.release]
 codegen-units = 1
