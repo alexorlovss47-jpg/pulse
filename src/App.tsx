@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Snapshot } from "./types";
 import { bytes, heat, temp, uptime, watts } from "./format";
+import { clipboardText } from "./export";
 
 const HISTORY = 60; // секунд на графике
 
@@ -68,6 +69,10 @@ function Spark({
   return <canvas ref={ref} className="spark" style={{ height }} />;
 }
 
+function ramPctCalc(s: Snapshot): number {
+  return s.ram_total > 0 ? (s.ram_used / s.ram_total) * 100 : 0;
+}
+
 interface CardProps {
   title: string;
   value: string;
@@ -100,7 +105,36 @@ export default function App() {
   const [netHist, setNetHist] = useState<number[]>([]);
   const [powerHist, setPowerHist] = useState<number[]>([]);
   const [paused, setPaused] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const prevNet = useRef<{ t: number; i: number; o: number } | null>(null);
+
+  const flash = (msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => setNotice(null), 3000);
+  };
+
+  /** Скачивание снапшота: диалог «Сохранить как…» (tauri-plugin-dialog), затем запись в файл. */
+  const exportJson = async () => {
+    if (!snap) return;
+    try {
+      const saved = await invoke<string | null>("export_metrics_dialog");
+      flash(saved ? `Сохранено: ${saved}` : "Экспорт отменён");
+    } catch (e) {
+      flash(`Ошибка экспорта: ${String(e)}`);
+    }
+  };
+
+  /** Текущие метрики — в буфер обмена (navigator.clipboard). */
+  const copyMetrics = async () => {
+    if (!snap) return;
+    const text = clipboardText(snap, ramPctCalc(snap));
+    try {
+      await navigator.clipboard.writeText(text);
+      flash("Метрики скопированы в буфер обмена");
+    } catch {
+      flash("Не удалось скопировать — буфер обмена недоступен");
+    }
+  };
 
   useEffect(() => {
     if (paused) return;
@@ -177,11 +211,23 @@ export default function App() {
         </div>
         <div className="topbar-right">
           <span className="uptime">аптайм {uptime(snap.uptime_secs)}</span>
+          <button className="ghost" onClick={copyMetrics}>
+            Копировать
+          </button>
+          <button className="ghost" onClick={exportJson}>
+            Экспорт JSON
+          </button>
           <button className="ghost" onClick={() => setPaused((p) => !p)}>
             {paused ? "▶ Продолжить" : "❚❚ Пауза"}
           </button>
         </div>
       </header>
+
+      {notice && (
+        <div className="banner" role="status">
+          {notice}
+        </div>
+      )}
 
       {snap.macmon_error && (
         <div className="banner">

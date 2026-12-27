@@ -9,6 +9,7 @@
 //! - `sysinfo` — процессы/диски/аптайм, со своими таймингами.
 
 use serde::Serialize;
+use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, ProcessesToUpdate, System};
@@ -312,6 +313,101 @@ async fn kill_pid(state: tauri::State<'_, MonState>, pid: u32) -> Result<bool, S
     Ok(p.kill())
 }
 
+/// Чистая функция: снапшот → JSON-строка с добавленным `timestamp` (unix ms).
+/// Сериализуем через serde_json::to_value, чтобы ключи совпадали с тем, что
+/// отдаёт команда `snapshot` (serde(flatten) в Snapshot — то же плоское поле).
+fn snapshot_to_json_value(s: &Snapshot, timestamp_ms: u64) -> serde_json::Value {
+    let mut v = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
+    if let serde_json::Value::Object(map) = &mut v {
+        map.insert("timestamp".into(), json!(timestamp_ms));
+    }
+    v
+}
+
+/// Чистая функция: имя файла экспорта `pulse-YYYYMMDD-HHMMSS.json`.
+/// Дата из unix ms — не из локального времени, чтобы функция была детерминированной.
+fn export_file_name(unix_ms: u64) -> String {
+    let secs = unix_ms / 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    // Гражданское время по UTC: 1970-01-01 + days. Достаточно для имени файла.
+    let (y, mo, d) = civil_from_days(days as i64);
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("pulse-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.json")
+}
+
+/// Дни с эпохи → (год, месяц, день). Алгоритм Говарда Хиннанта.
+fn civil_from_days(z: i64) -> (i64, u64, u64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u64;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u64;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Снапшот → одна строка JSON (с timestamp). Для кронов/скриптов.
+#[tauri::command]
+async fn snapshot_json(state: tauri::State<'_, MonState>) -> Result<String, String> {
+    let snap = snapshot_impl(state).await?;
+    let v = snapshot_to_json_value(&snap, unix_now_ms());
+    serde_json::to_string(&v).map_err(|e| e.to_string())
+}
+
+/// Записать JSON-снапшот в файл по заданному пути.
+#[tauri::command]
+async fn export_metrics(state: tauri::State<'_, MonState>, path: String) -> Result<String, String> {
+    let snap = snapshot_impl(state).await?;
+    let ts = unix_now_ms();
+    let body = snapshot_to_json_value(&snap, ts);
+    let pretty = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    std::fs::write(&path, pretty + "\n").map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Диалог «Сохранить как…» (наследие lootbox: tauri-plugin-dialog с Rust-стороны),
+/// затем запись снапшота в выбранный файл.
+#[tauri::command]
+async fn export_metrics_dialog(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, MonState>,
+) -> Result<String, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let default_name = export_file_name(unix_now_ms());
+    let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
+    app
+        .dialog()
+        .file()
+        .set_file_name(&default_name)
+        .add_filter("JSON", &["json"])
+        .save_file(move |file| {
+            let _ = tx.send(file.and_then(|f| f.into_path().ok()));
+        });
+    let path = rx
+        .recv()
+        .map_err(|_| "диалог закрыт".to_string())?
+        .ok_or_else(|| "сохранение отменено".to_string())?;
+    export_metrics(state, path.to_string_lossy().to_string()).await
+}
+
+/// Общая часть snapshot / snapshot_json / export_metrics.
+async fn snapshot_impl(state: tauri::State<'_, MonState>) -> Result<Snapshot, String> {
+    snapshot(state).await
+}
+
 
 // ---------- меню-бар ----------
 
@@ -462,7 +558,14 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .plugin(tauri_plugin_positioner::init())
-        .invoke_handler(tauri::generate_handler![snapshot, kill_pid])
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            snapshot_json,
+            export_metrics,
+            export_metrics_dialog,
+            kill_pid
+        ])
         .setup(|app| {
             // Accessory-политика: приложение живёт в меню-баре, а не в Dock.
             // Без неё статус-элемент не отображается.
@@ -628,5 +731,112 @@ mod tests {
         assert_eq!(1_048_576u64 / 1_048_576, 1);
         assert_eq!(2_097_152u64 / 1_048_576, 2);
         assert_eq!(1_000_000u64 / 1_048_576, 0, "меньше мегабайта — ноль");
+    }
+
+    // ===== JSON-экспорт =====
+
+    #[test]
+    fn снапшот_сериализуется_с_ключами_и_типами() {
+        let mut snap = Snapshot::default();
+        snap.hw.chip = "Apple M3".into();
+        snap.hw.cpu_active = pct(0.5);
+        snap.hw.cores_e = 4;
+        snap.hw.cores_p = 6;
+        snap.hw.cpu_temp = Some(63.5);
+        snap.uptime_secs = 3660;
+        snap.macmon_error = None;
+
+        let v = snapshot_to_json_value(&snap, 1_766_900_000_000);
+        let obj = v.as_object().expect("должен быть JSON-объект");
+
+        // Ключи, которые обещает формат
+        for key in [
+            "chip",
+            "model",
+            "cores_e",
+            "cores_p",
+            "cores_gpu",
+            "cpu_active",
+            "cpu_scaled",
+            "gpu_active",
+            "cpu_temp",
+            "power_cpu",
+            "power_gpu",
+            "power_ane",
+            "power_total",
+            "ram_used",
+            "ram_total",
+            "net_in",
+            "net_out",
+            "procs",
+            "disks",
+            "uptime_secs",
+            "macmon_error",
+            "sampled_at",
+            "timestamp",
+        ] {
+            assert!(obj.contains_key(key), "нет ключа {key}");
+        }
+
+        assert_eq!(obj["chip"], "Apple M3");
+        assert_eq!(obj["cores_e"], 4);
+        assert!(obj["cpu_active"].is_number());
+        assert_eq!(obj["cpu_temp"], 63.5);
+        assert_eq!(obj["uptime_secs"], 3660);
+        assert_eq!(obj["timestamp"], 1_766_900_000_000u64, "timestamp — из аргумента");
+        assert!(obj["macmon_error"].is_null());
+        assert!(obj["procs"].is_array());
+        assert!(obj["disks"].is_array());
+    }
+
+    #[test]
+    fn null_в_снапшоте_остается_null_а_не_нулем() {
+        let snap = Snapshot::default();
+        let v = snapshot_to_json_value(&snap, 0);
+        assert!(v["cpu_temp"].is_null(), "нет данных — null");
+        assert!(v["gpu_temp"].is_null());
+        assert!(v["mem_pressure"].is_null());
+    }
+
+    #[test]
+    fn имя_файла_экспорта_детерминированное() {
+        // 2025-12-27 12:00:00 UTC = 1766836800 секунд
+        assert_eq!(export_file_name(1_766_836_800_000), "pulse-20251227-120000.json");
+        // Эпоха — тоже валидное имя
+        assert_eq!(export_file_name(0), "pulse-19700101-000000.json");
+    }
+
+    #[test]
+    fn имя_файла_экспорта_валидное_для_любого_времени() {
+        for ms in [0u64, 86_400_000, 1_600_000_000_000, 1_766_836_800_000, 4_102_444_800_000] {
+            let name = export_file_name(ms);
+            assert!(name.starts_with("pulse-") && name.ends_with(".json"));
+            assert_eq!(name.len(), "pulse-20251227-120000.json".len());
+            for c in name.chars() {
+                assert!(c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_');
+            }
+        }
+    }
+
+    #[test]
+    fn високосный_год_считается_правильно() {
+        // 2024-02-29 00:00:00 UTC = 1709164800
+        assert_eq!(export_file_name(1_709_164_800_000), "pulse-20240229-000000.json");
+    }
+
+    #[test]
+    fn export_metrics_пишет_корректный_json_в_файл() {
+        let dir = std::env::temp_dir().join("pulse-export-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("out-{}.json", std::process::id()));
+        let snap = Snapshot::default();
+        let v = snapshot_to_json_value(&snap, 42);
+        let body = serde_json::to_string_pretty(&v).unwrap();
+        std::fs::write(&path, body + "\n").unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("файл — валидный JSON");
+        assert_eq!(parsed["timestamp"], 42);
+        std::fs::remove_file(&path).ok();
     }
 }

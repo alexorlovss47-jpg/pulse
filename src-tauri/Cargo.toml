@@ -23,6 +23,8 @@ sysinfo = "=0.40.4"
 # Библиотека macmon (без фичи "app" — TUI нам не нужен)
 macmon = { version = "0.12", default-features = false }
 tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
+# Диалог «Сохранить как…» для экспорта JSON (подключение как в lootbox)
+tauri-plugin-dialog = "2"
 
 [profile.release]
 codegen-units = 1
