@@ -1,6 +1,6 @@
 [package]
 name = "sys-monitor"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pulse — native system monitor for Apple Silicon macOS"
 authors = ["Alex Eagles"]
 edition = "2024"
